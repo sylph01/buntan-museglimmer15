@@ -29,7 +29,7 @@ GFX1201_KERNELS = muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 \
     muse_matrix_swiglu muse_prompt_attention muse_prompt_attention4 \
     muse_prompt_attention4_short muse_prompt_attention_full muse_prompt_attention_full_short \
     muse_prompt_attention_short muse_verify_f16 muse_verify_int8 \
-    muse_verify_swiglu
+    muse_verify_swiglu qwen4_backbone_wmma
 GFX1201_SPV = $(addprefix build/gfx1201_,$(addsuffix .spv,$(GFX1201_KERNELS)))
 $(GFX1201_SPV): private layout_flag = -DCITRI_GFX1201
 all: $(GFX1201_SPV)
@@ -127,8 +127,8 @@ build/prepare_prompt.spv: shaders/prepare.comp shaders/token_dispatch.glsl | bui
 build/prompt_attention.spv: shaders/prompt_attention.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-build/qwen4_backbone_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl | build
-	glslc --target-env=vulkan1.3 -DCOMPACT_BACKBONE -O $< -o $@
+build/gfx1201_qwen4_backbone_wmma.spv build/qwen4_backbone_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl | build
+	glslc $(layout_flag) --target-env=vulkan1.3 -DCOMPACT_BACKBONE -O $< -o $@
 
 build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@

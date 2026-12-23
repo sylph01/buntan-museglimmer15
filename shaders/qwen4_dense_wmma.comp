@@ -5,6 +5,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_control_flow_attributes : require
 #define TILE 128
@@ -19,6 +20,7 @@ layout(constant_id=0) const uint format=44;
 #endif
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
 shared uint a_tile[TILE*36], b_tile[TILE*36];
+shared float layout_probe[256];
 #include "qwen4_matrix_half.glsl"
 #ifdef COMPACT_BACKBONE
 // Four weights of a block as binary16, with each format's block factors
@@ -39,6 +41,26 @@ void main() {
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint row=(linear/gl_NumWorkGroups.y)*TILE,token=(linear%gl_NumWorkGroups.y)*TILE;
     uint blocks=p.cols/32;
+
+    // As muse_matrix_f16: output NaN unless the accumulator layout is the
+    // one this binary was compiled for.
+    layout_probe[tid]=float(tid);
+    barrier();
+    bool expected;
+    {
+        MAT(float,gl_MatrixUseAccumulator) index;
+        coopMatLoad(index,layout_probe,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        bool ok=index.length()==8;
+#ifdef CITRI_GFX1201
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(i+8*(lane/16))*16+lane%16;
+#else
+        for(uint i=0;i<8 && ok;i++) ok=uint(index[i])==(2*i+lane/16)*16+lane%16;
+#endif
+        expected=subgroupAll(ok);
+    }
+    float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+    barrier();
+
     MAT(float,gl_MatrixUseAccumulator) acc[8];
     [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     for(uint k=0;k<blocks;k+=2) {
@@ -79,9 +101,14 @@ void main() {
         barrier();
     }
     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
-        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
+#ifdef CITRI_GFX1201
+        uint acc_row=e+8*(lane/16);
+#else
+        uint acc_row=2*e+lane/16;
+#endif
+        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+acc_row,r=row+(wave/2)*32+j*16+lane%16;
         uint at=t*p.rows+r;
-        float v=acc[i*2+j][e];
+        float v=acc[i*2+j][e]+poison;
         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
         if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
         w[p.outvec+at]=floatBitsToUint(v);
