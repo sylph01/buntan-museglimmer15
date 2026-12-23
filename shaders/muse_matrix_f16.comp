@@ -15,9 +15,17 @@
 // qwen4_routed_wmma), and copies one activation block's codes, which
 // muse_expand_codes wrote as binary16 at p.x (sixteen words per block;
 // exact); each token's activation scale (in the Q8 blocks at p.qx)
-// applies once at the end, as in muse_matrix_int8. A workgroup of eight waves32 owns 128 rows and 128
-// tokens, each wave 32 rows by 64 tokens as eight tiles. The next stage's
+// applies once at the end, as in muse_matrix_int8. A workgroup owns ROWS rows
+// and TOKENS tokens (128 each unless set), with two threads a row; each wave
+// owns ROW_TILES*16 rows (32) by PANELS*16 tokens (64). The next stage's
 // blocks load and decode while the current one computes.
+//
+// The options do not change the output. On an R9700 (Mesa 26.2.4), 256
+// tokens with four row tiles are 8-24% faster, as twice the tokens share each
+// decoded weight, and 64 by 64 is over twice as fast for K and V, whose 256
+// rows make few large workgroups (see shaders.mk and MuseGlimmer.f16_kernel).
+// BANKSWIZ: as muse_matrix_int8, rows in 8-byte units with rows 8-15 of each
+// 16 one unit later.
 //
 // SWIGLU: as muse_matrix_int8 (rows alternate sixteen gate and sixteen up
 // rows; silu(gate)*up and op 26's statistics for 64 rows).
@@ -29,24 +37,40 @@ layout(constant_id=0) const uint format=44;
 #include "tile_dot.glsl"
 #include "qwen4_matrix_half.glsl"
 #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+#ifndef ROWS
 #define ROWS 128
+#endif
 #ifndef TOKENS
 #define TOKENS 128
 #endif
-// Token tiles per wave (16 tokens each).
-#define PANELS (TOKENS/32)
-#define THREADS 256
+#define THREADS (2*ROWS)
+// Row and token tiles per wave (16 rows or tokens each), and the waves that
+// share a wave's rows.
+#ifndef ROW_TILES
+#define ROW_TILES 2
+#endif
+#define TG ((THREADS/32)*ROW_TILES*16/ROWS)
+#define PANELS (TOKENS/(16*TG))
 layout(local_size_x=THREADS) in;
 #define STAGE 64
 // Rows of 64 binary16 values (eight 16-byte units), padded by one unit
 // against bank conflicts in tile loads.
 #define STRIDE (STAGE/8+1)
+#ifdef BANKSWIZ
+#define UNITS 2
+#define SHIFT(row) (((row)>>3)&1u)
+shared uvec2 weights[ROWS*STRIDE*2+1];
+shared uvec2 activations[TOKENS*STRIDE*2+1];
+#else
+#define UNITS 1
+#define SHIFT(row) 0u
 shared uvec4 weights[ROWS*STRIDE];
 shared uvec4 activations[TOKENS*STRIDE];
+#endif
 shared float layout_probe[256];
 #ifdef SWIGLU
 #define OUT_ROWS (ROWS/2)
-shared vec2 partial_stats[4][TOKENS];
+shared vec2 partial_stats[ROWS/32][TOKENS];
 #else
 #define OUT_ROWS ROWS
 #endif
@@ -85,14 +109,14 @@ uvec2 weight_pair(QuantBlock block,uint fmt,uint j) {
 }
 
 // Thread t stages row (and token) t/2, block t%2 of each stage.
-#define XBLOCKS (TOKENS/128)
+#define XBLOCKS (TOKENS/ROWS)
 struct Staged { QuantBlock block; uvec4 x[XBLOCKS][4]; };
 uint block_base, weight_block, x_at;
 
 void fetch(uint s,out Staged d) {
     load_quant_block(block_base,(format&255)-32,weight_block+2*s,d.block);
     [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
-        uint at=x_at+u*128*(p.cols/32)*16+32*s;
+        uint at=x_at+u*ROWS*(p.cols/32)*16+32*s;
         [[unroll]] for(uint k=0;k<4;k++) d.x[u][k]=uvec4(w[at+4*k],w[at+4*k+1],w[at+4*k+2],w[at+4*k+3]);
     }
 }
@@ -102,10 +126,20 @@ void store(Staged d) {
     uint fmt=(format&255)-32;
     [[unroll]] for(uint k=0;k<4;k++) {
         uvec2 a=weight_pair(d.block,fmt,2*k), b=weight_pair(d.block,fmt,2*k+1);
+#ifdef BANKSWIZ
+        uint unit=2*(at+k)+SHIFT(tid>>1);
+        weights[unit]=a;
+        weights[unit+1]=b;
+        [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
+            activations[unit+u*ROWS*STRIDE*2]=d.x[u][k].xy;
+            activations[unit+u*ROWS*STRIDE*2+1]=d.x[u][k].zw;
+        }
+#else
         weights[at+k]=uvec4(a,b);
         [[unroll]] for(uint u=0;u<XBLOCKS;u++) {
-            activations[at+u*128*STRIDE+k]=d.x[u][k];
+            activations[at+u*ROWS*STRIDE+k]=d.x[u][k];
         }
+#endif
     }
 }
 
@@ -114,7 +148,7 @@ void main() {
     uint token_tiles=gl_NumWorkGroups.y;
     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
     uint row0=(linear/token_tiles)*ROWS, token0=(linear%token_tiles)*TOKENS;
-    uint wave_row=(wave/2)*32, wave_token=(wave%2)*(TOKENS/2);
+    uint wave_row=(wave/TG)*(ROW_TILES*16), wave_token=(wave%TG)*(TOKENS/TG);
     uint blocks=p.cols/32, stages=p.cols/STAGE;
 
     for(uint i=tid;i<256;i+=THREADS) layout_probe[i]=float(i);
@@ -132,8 +166,8 @@ void main() {
         expected=subgroupAll(ok);
     }
 
-    MAT(float,gl_MatrixUseAccumulator) acc[2][PANELS];
-    [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<PANELS;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+    MAT(float,gl_MatrixUseAccumulator) acc[ROW_TILES][PANELS];
+    [[unroll]] for(uint r=0;r<ROW_TILES;r++) [[unroll]] for(uint c=0;c<PANELS;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
     {
         uint row=tid>>1, base;
         weight_block=weight_row(row0,row,base)*blocks+(tid&1u);
@@ -155,10 +189,10 @@ void main() {
             [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
                 MAT(float16_t,gl_MatrixUseB) xb[PANELS];
                 [[unroll]] for(uint c=0;c<PANELS;c++)
-                    coopMatLoad(xb[c],activations,(wave_token+16*c)*STRIDE+2*ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
-                [[unroll]] for(uint r=0;r<2;r++) {
+                    coopMatLoad(xb[c],activations,((wave_token+16*c)*STRIDE+2*ks)*UNITS+SHIFT(lane),STRIDE*UNITS,gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for(uint r=0;r<ROW_TILES;r++) {
                     MAT(float16_t,gl_MatrixUseA) wa;
-                    coopMatLoad(wa,weights,(wave_row+16*r)*STRIDE+2*ks,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(wa,weights,((wave_row+16*r)*STRIDE+2*ks)*UNITS+SHIFT(lane),STRIDE*UNITS,gl_CooperativeMatrixLayoutRowMajor);
                     [[unroll]] for(uint c=0;c<PANELS;c++) acc[r][c]=coopMatMulAdd(wa,xb[c],acc[r][c]);
                 }
             }
@@ -166,13 +200,14 @@ void main() {
     }
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
 #ifdef SWIGLU
-    uint out0=row0/2+(wave/2)*16;
-    [[unroll]] for(uint c=0;c<PANELS;c++) {
+    // Each pair of row tiles holds sixteen rows of gate and of up.
+    [[unroll]] for(uint pair=0;pair<ROW_TILES/2;pair++) [[unroll]] for(uint c=0;c<PANELS;c++) {
+        uint out0=row0/2+(wave/TG)*(ROW_TILES*8)+16*pair;
         uint column=wave_token+16*c+lane%16, t=token0+column;
         float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
         float ss=0, peak=0;
         [[unroll]] for(uint i=0;i<8;i++) {
-            float gate=acc[0][c][i]*xs, up=acc[1][c][i]*xs;
+            float gate=acc[2*pair][c][i]*xs, up=acc[2*pair+1][c][i]*xs;
             float h=gate/(1.0+exp(-gate))*up+poison;
 #ifdef CITRI_GFX1201
             w[p.outvec+t*p.rows+out0+i+8*(lane/16)]=floatBitsToUint(h);
@@ -184,11 +219,11 @@ void main() {
         }
         ss+=subgroupShuffleXor(ss,16);
         peak=max(peak,subgroupShuffleXor(peak,16));
-        if(lane<16) partial_stats[wave/2][column]=vec2(ss,peak);
+        if(lane<16) partial_stats[(wave/TG)*(ROW_TILES/2)+pair][column]=vec2(ss,peak);
     }
     barrier();
     {
-        for(uint i=tid;i<2*TOKENS;i+=THREADS) {
+        for(uint i=tid;i<(ROWS/64)*TOKENS;i+=THREADS) {
             uint block=i/TOKENS, column=i%TOKENS;
             vec2 x=partial_stats[2*block][column], y=partial_stats[2*block+1][column];
             uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64+block);
@@ -200,7 +235,7 @@ void main() {
     [[unroll]] for(uint c=0;c<PANELS;c++) {
         uint t=token0+wave_token+16*c+lane%16;
         float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
-        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) {
+        [[unroll]] for(uint r=0;r<ROW_TILES;r++) [[unroll]] for(uint i=0;i<8;i++) {
 #ifdef CITRI_GFX1201
             uint row=row0+wave_row+16*r+i+8*(lane/16);
 #else

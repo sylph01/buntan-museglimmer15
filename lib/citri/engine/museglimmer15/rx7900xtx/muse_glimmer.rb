@@ -77,7 +77,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -152,7 +152,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -177,7 +177,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
 
     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
     # its quantization.
-    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu',
+                       'muse_matrix_f16_256' => 'muse_matrix_f16_swiglu_256' }.freeze
+    # Rows and tokens per workgroup of the matrix kernels, when not 128.
+    MATRIX_TILES = { 'muse_matrix_int8_64' => [64, 128], 'muse_matrix_f16_64' => [64, 64], 'muse_matrix_f16_256' => [128, 256] }.freeze
 
     # A projection's path in prompt schedules: :verify_f16, :verify
     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
@@ -212,8 +215,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # selects qwen4_backbone_wmma for comparison).
       if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
       elsif shared && (args[3] % 256).zero? then MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
-      else 'muse_matrix_f16'
+      else f16_kernel(rows)
       end
+    end
+
+    # On an R9700, prompt batches in multiples of 256 use larger FP16 tiles,
+    # except for K and V, whose few rows use smaller ones. The output is the
+    # same (Mesa 26.2.4; see muse_matrix_f16.comp).
+    def f16_kernel(rows)
+      return 'muse_matrix_f16' unless MuseGlimmer.gfx1201? && (@batch % 256).zero?
+      rows <= 256 ? 'muse_matrix_f16_64' : 'muse_matrix_f16_256'
     end
 
     # The op 26 after a gate and up pair (the statistics of its SwiGLU
@@ -286,13 +297,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       shader = route
       matrix = prompt_kernel(shader, [first, 0])
       op_args = args
-      if shader == 'muse_matrix_f16'
+      if shader.start_with?('muse_matrix_f16')
         args = args.dup
         args[0] = expanded_codes(args[1], args[3])
       end
-      tile = shader == 'muse_matrix_int8_64' ? 64 : 128
+      tile, tokens = MATRIX_TILES.fetch(shader, [128, 128])
       if second.zero?
-        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/tokens]
         @expanded_until = @prompt_dispatches.size
         return
       end
@@ -305,7 +316,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
         stats = @swiglu_stats.fetch(rows)
         params = args.dup
         params[10], params[11] = stats, @strides.fetch(stats)
-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/(tile/2), @batch/128]
+        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/(tile/2), @batch/tokens]
         @expanded_until = @prompt_dispatches.size
         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
         return
@@ -314,7 +325,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       [[gate, args[4]], [up, args[5]]].each do |out, weight|
         params = args.dup
         params[2], params[4], params[5] = out, weight, 0
-        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/128]
+        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/tokens]
       end
       @expanded_until = @prompt_dispatches.size
       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
