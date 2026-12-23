@@ -16,7 +16,7 @@ build/iq-tables.bin: build/iq-tables
 
 # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
-    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_selector muse_verify_f16 muse_verify_int8 \
     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
@@ -29,9 +29,12 @@ GFX1201_KERNELS = muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 \
     muse_matrix_swiglu muse_prompt_attention muse_prompt_attention4 \
     muse_prompt_attention4_short muse_prompt_attention_full muse_prompt_attention_full_short \
     muse_prompt_attention_short muse_verify_f16 muse_verify_int8 \
-    muse_verify_swiglu qwen4_backbone_wmma
+    muse_verify_swiglu qwen4_backbone_wmma muse_matrix_int8_64 muse_matrix_swiglu_64
 GFX1201_SPV = $(addprefix build/gfx1201_,$(addsuffix .spv,$(GFX1201_KERNELS)))
 $(GFX1201_SPV): private layout_flag = -DCITRI_GFX1201
+# On an R9700 (Mesa 26.2.4) these options make the 128-row int8 tile 7-10%
+# faster, with the same output; FETCHFIRST and the 64-row tile are slower.
+build/gfx1201_muse_matrix_int8.spv build/gfx1201_muse_matrix_swiglu.spv: private layout_flag = -DCITRI_GFX1201 -DFETCHOPT -DBANKSWIZ
 all: $(GFX1201_SPV)
 
 build/decode_muse.spv: shaders/decode.comp shaders/sampling_ops.glsl shaders/token_dispatch.glsl shaders/wave_sum64.glsl | build
@@ -66,6 +69,13 @@ build/gfx1201_muse_matrix_int8.spv build/muse_matrix_int8.spv: shaders/muse_matr
 
 build/gfx1201_muse_matrix_swiglu.spv build/muse_matrix_swiglu.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
 	glslc $(layout_flag) --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
+
+# The 64-row tile for RADV from Mesa 25.3 (MuseGlimmer.matrix_rows).
+build/gfx1201_muse_matrix_int8_64.spv build/muse_matrix_int8_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
+	glslc $(layout_flag) --target-env=vulkan1.3 -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
+
+build/gfx1201_muse_matrix_swiglu_64.spv build/muse_matrix_swiglu_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
+	glslc $(layout_flag) --target-env=vulkan1.3 -DSWIGLU -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
 
 build/muse_norm_scalar.spv: shaders/muse_norm_scalar.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
