@@ -13,7 +13,7 @@
 // with a token is xs * (fx_g * sum(q*c) + fy_g * sum(c)): sixteen
 // 16x16x16 int8 products give sum(q*c) exactly in int32, and the factors
 // fold it into FP32 once per group. A workgroup of eight waves32 owns ROWS
-// rows (128, or 64) and 128 tokens, each wave 32 rows by ACC_C*16 tokens
+// rows (128, or 64) and TOKENS tokens (128 unless set), each wave 32 rows by ACC_C*16 tokens
 // (64, or 32), so that per sixteen columns two weight and ACC_C activation
 // tile loads feed 2*ACC_C products. Each half group of 128 columns stages in
 // shared memory: the weights' codes as int8 rows, and the activation codes
@@ -33,6 +33,12 @@
 // rows 8-15 of each 16 shifted by one unit, against bank conflicts in the
 // tile loads.
 //
+// TOKENS=256 shares each decoded weight among twice the tokens. It needs
+// THREADS=512, as a wave with sixteen tiles runs out of registers for its
+// sums, and BANKSWIZ. On an R9700 (Mesa 26.2.4) it is 6-12% faster than 128
+// tokens (the same for attn_output), and 64 rows by 64 tokens are twice as
+// fast for K and V, whose 256 rows make few large workgroups.
+//
 // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
 // alternate sixteen gate rows (weights a) and the same sixteen up rows
 // (weights b), so that a lane holds both values of an output, and it
@@ -46,8 +52,12 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 #ifndef ROWS
 #define ROWS 128
 #endif
+#ifndef TOKENS
 #define TOKENS 128
+#endif
+#ifndef THREADS
 #define THREADS 256
+#endif
 // Row groups of 32 (a wave's rows), waves per row group, and each wave's
 // tiles of 16 tokens.
 #define RG (ROWS/32)
@@ -78,8 +88,18 @@ shared int totals[TOKENS];
 shared int32_t layout_probe[256];
 #ifdef SWIGLU
 #define OUT_ROWS (ROWS/2)
-// Each row group's per-token partial statistics.
+// Each row group's per-token partial statistics: with 256 tokens in the
+// activations' memory once the products are done, to stay within 64 KB.
+#if TOKENS>128
+#define PARTIAL(group,token) activations[(group)*TOKENS+(token)]
+#define PACK_STATS floatBitsToUint
+#define UNPACK_STATS uintBitsToFloat
+#else
 shared vec2 partial_stats[RG][TOKENS];
+#define PARTIAL(group,token) partial_stats[group][token]
+#define PACK_STATS
+#define UNPACK_STATS
+#endif
 #else
 #define OUT_ROWS ROWS
 #endif
@@ -289,6 +309,9 @@ void main() {
     // Scale by each token's activation scale and write token-major rows.
     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
 #ifdef SWIGLU
+#if TOKENS>128
+    barrier();
+#endif
     uint out0=row0/2+(wave/TG)*16;
     [[unroll]] for(uint c=0;c<ACC_C;c++) {
         uint column=wave_token+16*c+lane%16, t=token0+column;
@@ -307,14 +330,14 @@ void main() {
         }
         ss+=subgroupShuffleXor(ss,16);
         peak=max(peak,subgroupShuffleXor(peak,16));
-        if(lane<16) partial_stats[wave/TG][column]=vec2(ss,peak);
+        if(lane<16) PARTIAL(wave/TG,column)=PACK_STATS(vec2(ss,peak));
     }
     barrier();
     {
         // Two row groups' 32 outputs a block: RG/2 blocks per token.
         uint block=tid/TOKENS, column=tid%TOKENS;
         if(block<RG/2) {
-            vec2 x=partial_stats[2*block][column], y=partial_stats[2*block+1][column];
+            vec2 x=UNPACK_STATS(PARTIAL(2*block,column)), y=UNPACK_STATS(PARTIAL(2*block+1,column));
             uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64+block);
             w[at]=floatBitsToUint(x.x+y.x);
             w[at+1]=floatBitsToUint(max(x.y,y.y));

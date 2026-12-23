@@ -77,7 +77,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
     # without barriers between them, so that the small K and V products
     # share the GPU with the others.
-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
+    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_256 muse_matrix_int8_64 muse_matrix_int8_64_64 muse_matrix_swiglu muse_matrix_swiglu_256 muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
     def build_prompt_schedule
       # Each schedule (the prompt batch, verification widths) fuses its own.
       @fused_stats = {}
@@ -152,7 +152,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     def decode_shader = 'decode_muse'
     def attention_shader = 'muse_attention'
     def tile_formats = TILES
-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_256 muse_matrix_int8_64 muse_matrix_int8_64_64 muse_matrix_swiglu muse_matrix_swiglu_256 muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu muse_matrix_f16_swiglu_256 muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
     # Matrix prompt attention stages each K/V chunk for this many query heads.
     def prompt_attention_waves = 8
@@ -178,9 +178,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
     # its quantization.
     SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu',
-                       'muse_matrix_f16_256' => 'muse_matrix_f16_swiglu_256' }.freeze
+                       'muse_matrix_int8_256' => 'muse_matrix_swiglu_256', 'muse_matrix_f16_256' => 'muse_matrix_f16_swiglu_256' }.freeze
     # Rows and tokens per workgroup of the matrix kernels, when not 128.
-    MATRIX_TILES = { 'muse_matrix_int8_64' => [64, 128], 'muse_matrix_f16_64' => [64, 64], 'muse_matrix_f16_256' => [128, 256] }.freeze
+    MATRIX_TILES = { 'muse_matrix_int8_64' => [64, 128], 'muse_matrix_int8_64_64' => [64, 64], 'muse_matrix_int8_256' => [128, 256],
+                     'muse_matrix_f16_64' => [64, 64], 'muse_matrix_f16_256' => [128, 256] }.freeze
 
     # A projection's path in prompt schedules: :verify_f16, :verify
     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
@@ -214,16 +215,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       # weights expanded with their block scales (CITRI_MUSE_BACKBONE=1
       # selects qwen4_backbone_wmma for comparison).
       if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
-      elsif shared && (args[3] % 256).zero? then MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
+      elsif shared && (args[3] % 256).zero? then int8_kernel(rows)
       else f16_kernel(rows)
       end
     end
 
-    # On an R9700, prompt batches in multiples of 256 use larger FP16 tiles,
+    # On an R9700, prompt batches in multiples of 256 use larger tiles,
     # except for K and V, whose few rows use smaller ones. The output is the
-    # same (Mesa 26.2.4; see muse_matrix_f16.comp).
+    # same (Mesa 26.2.4; see muse_matrix_int8.comp and muse_matrix_f16.comp).
+    def large_tiles? = MuseGlimmer.gfx1201? && (@batch % 256).zero?
+
+    def int8_kernel(rows)
+      return 'muse_matrix_int8_64' if MuseGlimmer.matrix_rows == 64
+      return 'muse_matrix_int8' unless large_tiles?
+      rows <= 256 ? 'muse_matrix_int8_64_64' : 'muse_matrix_int8_256'
+    end
+
     def f16_kernel(rows)
-      return 'muse_matrix_f16' unless MuseGlimmer.gfx1201? && (@batch % 256).zero?
+      return 'muse_matrix_f16' unless large_tiles?
       rows <= 256 ? 'muse_matrix_f16_64' : 'muse_matrix_f16_256'
     end
 

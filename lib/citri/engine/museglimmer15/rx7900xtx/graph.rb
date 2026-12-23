@@ -113,6 +113,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
       muse_prompt_attention_short muse_verify_f16 muse_verify_int8
       muse_verify_swiglu qwen4_backbone_wmma muse_matrix_int8_64 muse_matrix_swiglu_64
       muse_matrix_f16_256 muse_matrix_f16_64 muse_matrix_f16_swiglu_256
+      muse_matrix_int8_256 muse_matrix_int8_64_64 muse_matrix_swiglu_256
     ].freeze
 
     def shader_path(name)
